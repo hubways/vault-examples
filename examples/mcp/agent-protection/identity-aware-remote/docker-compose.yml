@@ -1,7 +1,7 @@
 services:
   # Keycloak - Identity Provider (Dev Mode)
   keycloak:
-    image: quay.io/keycloak/keycloak:26.4
+    image: quay.io/keycloak/keycloak:latest
     container_name: keycloak
     environment:
       KC_HOSTNAME: localhost
@@ -18,7 +18,7 @@ services:
 
   # HashiCorp Vault
   vault:
-    image: hashicorp/vault:1.21
+    image: hashicorp/vault:latest
     container_name: vault
     cap_add:
       - IPC_LOCK
@@ -62,7 +62,7 @@ services:
 
   # PostgreSQL Database
   postgresql:
-    image: postgres:17
+    image: postgres:latest
     container_name: postgresql
     ports:
       - "5432:5432"
