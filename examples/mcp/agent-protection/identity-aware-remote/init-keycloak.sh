@@ -1,166 +1,152 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-set -e
-
-echo "Initializing Keycloak..."
-
-# Wait for Keycloak to be ready
-echo "Waiting for Keycloak to be ready..."
-# Check if Keycloak is ready by accessing the realms endpoint
-until curl -f http://localhost:8080/realms/master > /dev/null 2>&1; do
-  echo "Waiting for Keycloak..."
-  sleep 5
-done
-
-echo "Keycloak is ready!"
-
-# Get admin token
-echo "Getting admin token..."
-TOKEN=$(curl -s -X POST "http://localhost:8080/realms/master/protocol/openid-connect/token" \
-  -H "Content-Type: application/x-www-form-urlencoded" \
-  -d "username=admin" \
-  -d "password=admin" \
-  -d "grant_type=password" \
-  -d "client_id=admin-cli" | python3 -c "import sys, json; print(json.load(sys.stdin)['access_token'])")
-
-if [ -z "$TOKEN" ] || [ "$TOKEN" == "None" ]; then
-  echo "Failed to get admin token"
-  exit 1
+if [[ "${DEBUG:-0}" == "1" ]]; then
+  set -x
 fi
 
-# Create realm
-echo "Creating realm: mcp-demo..."
-curl -s -X POST "http://localhost:8080/admin/realms" \
-  -H "Authorization: Bearer ${TOKEN}" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "realm": "mcp-demo",
-    "enabled": true,
-    "displayName": "MCP Demo Realm"
-  }' || echo "Realm may already exist"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/lib/common.sh
+source "${SCRIPT_DIR}/scripts/lib/common.sh"
+# shellcheck source=scripts/lib/keycloak.sh
+source "${SCRIPT_DIR}/scripts/lib/keycloak.sh"
 
-# Create client
-echo "Creating client: mcp-client..."
-CLIENT_RESPONSE=$(curl -s -X POST "http://localhost:8080/admin/realms/mcp-demo/clients" \
-  -H "Authorization: Bearer ${TOKEN}" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "clientId": "mcp-client",
-    "enabled": true,
-    "publicClient": false,
-    "secret": "mcp-client-secret",
-    "redirectUris": ["http://localhost:8501/*"],
-    "webOrigins": ["*"],
-    "protocol": "openid-connect",
-    "attributes": {
-      "access.token.lifespan": "3600"
-    }
-  }')
+# ==============================================================================
+# Configuration (overridable via environment variables)
+# ==============================================================================
+KEYCLOAK_REALM_DISPLAY_NAME="${KEYCLOAK_REALM_DISPLAY_NAME:-MCP Demo Realm}"
+KEYCLOAK_REDIRECT_URI="${KEYCLOAK_REDIRECT_URI:-http://localhost:8501/*}"
+KEYCLOAK_TOKEN_LIFESPAN="${KEYCLOAK_TOKEN_LIFESPAN:-3600}"
 
-# Get client UUID
-CLIENT_ID=$(curl -s -X GET "http://localhost:8080/admin/realms/mcp-demo/clients?clientId=mcp-client" \
-  -H "Authorization: Bearer ${TOKEN}" | python3 -c "import sys, json; print(json.load(sys.stdin)[0]['id'])")
+# ==============================================================================
+# Keycloak Provisioning Functions
+# ==============================================================================
+ensure_realm() {
+  local token="$1" payload
+  log "Ensuring realm '${KEYCLOAK_REALM}'..."
+  payload="$(jq -n \
+    --arg realm "$KEYCLOAK_REALM" \
+    --arg display "$KEYCLOAK_REALM_DISPLAY_NAME" \
+    '{ realm: $realm, enabled: true, displayName: $display }')"
+  keycloak_post_idempotent "$token" "/admin/realms" "$payload"
+  ok "Realm ready: ${KEYCLOAK_REALM}"
+}
 
-# Update client to include groups in token
-echo "Updating client protocol mappers..."
-curl -s -X POST "http://localhost:8080/admin/realms/mcp-demo/clients/${CLIENT_ID}/protocol-mappers/models" \
-  -H "Authorization: Bearer ${TOKEN}" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "groups",
-    "protocol": "openid-connect",
-    "protocolMapper": "oidc-usermodel-realm-role-mapper",
-    "config": {
+ensure_client() {
+  local token="$1" payload clients_json client_uuid
+  log "Ensuring client '${KEYCLOAK_CLIENT_ID}'..." >&2
+  payload="$(jq -n \
+    --arg cid "$KEYCLOAK_CLIENT_ID" \
+    --arg secret "$KEYCLOAK_CLIENT_SECRET" \
+    --arg redirect "$KEYCLOAK_REDIRECT_URI" \
+    --arg lifespan "$KEYCLOAK_TOKEN_LIFESPAN" \
+    '{
+      clientId: $cid,
+      enabled: true,
+      publicClient: false,
+      secret: $secret,
+      redirectUris: [$redirect],
+      webOrigins: ["*"],
+      protocol: "openid-connect",
+      attributes: { "access.token.lifespan": $lifespan }
+    }')"
+  keycloak_post_idempotent "$token" "/admin/realms/${KEYCLOAK_REALM}/clients" "$payload"
+
+  clients_json="$(keycloak_api GET "$token" "/admin/realms/${KEYCLOAK_REALM}/clients?clientId=${KEYCLOAK_CLIENT_ID}")"
+  client_uuid="$(jq -r '.[0].id // empty' <<<"$clients_json")"
+  if [[ -z "$client_uuid" ]]; then
+    err "Failed to retrieve UUID for client '${KEYCLOAK_CLIENT_ID}'"
+    return 1
+  fi
+  printf '%s\n' "$client_uuid"
+}
+
+ensure_client_mappers() {
+  local token="$1" client_uuid="$2" groups_mapper audience_mapper
+  local path="/admin/realms/${KEYCLOAK_REALM}/clients/${client_uuid}/protocol-mappers/models"
+
+  log "Ensuring protocol mappers on client '${KEYCLOAK_CLIENT_ID}'..."
+  groups_mapper="$(jq -n '{
+    name: "groups",
+    protocol: "openid-connect",
+    protocolMapper: "oidc-usermodel-realm-role-mapper",
+    config: {
       "claim.name": "groups",
       "jsonType.label": "String",
       "user.attribute": "groups",
       "id.token.claim": "true",
       "access.token.claim": "true"
     }
-  }' || echo "Groups mapper may already exist"
+  }')"
+  keycloak_post_idempotent "$token" "$path" "$groups_mapper"
 
-# Add audience mapper to set audience to mcp-client
-echo "Adding audience mapper..."
-curl -s -X POST "http://localhost:8080/admin/realms/mcp-demo/clients/${CLIENT_ID}/protocol-mappers/models" \
-  -H "Authorization: Bearer ${TOKEN}" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "audience-mapper",
-    "protocol": "openid-connect",
-    "protocolMapper": "oidc-audience-mapper",
-    "config": {
-      "included.client.audience": "mcp-client",
+  audience_mapper="$(jq -n --arg aud "$KEYCLOAK_CLIENT_ID" '{
+    name: "audience-mapper",
+    protocol: "openid-connect",
+    protocolMapper: "oidc-audience-mapper",
+    config: {
+      "included.client.audience": $aud,
       "id.token.claim": "true",
       "access.token.claim": "true"
     }
-  }' || echo "Audience mapper may already exist"
+  }')"
+  keycloak_post_idempotent "$token" "$path" "$audience_mapper"
+  ok "Protocol mappers ready (groups, audience-mapper)"
+}
 
-# Create users
-echo "Creating users..."
+ensure_user() {
+  local token="$1" username="$2" password="$3" email="$4" first_name="$5" last_name="$6"
+  local payload users_json user_id
 
-# User 1: alice
-echo "Creating user: alice..."
-ALICE_RESPONSE=$(curl -s -X POST "http://localhost:8080/admin/realms/mcp-demo/users" \
-  -H "Authorization: Bearer ${TOKEN}" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "username": "alice",
-    "email": "alice@example.com",
-    "firstName": "Alice",
-    "lastName": "Smith",
-    "enabled": true,
-    "credentials": [{
-      "type": "password",
-      "value": "alice123",
-      "temporary": false
-    }]
-  }')
+  log "Ensuring user '${username}'..."
+  payload="$(jq -n \
+    --arg username "$username" \
+    --arg email "$email" \
+    --arg first "$first_name" \
+    --arg last "$last_name" \
+    --arg password "$password" \
+    '{
+      username: $username,
+      email: $email,
+      firstName: $first,
+      lastName: $last,
+      enabled: true,
+      credentials: [{ type: "password", value: $password, temporary: false }]
+    }')"
+  keycloak_post_idempotent "$token" "/admin/realms/${KEYCLOAK_REALM}/users" "$payload"
 
-# Get alice user ID
-sleep 2
-ALICE_USER_ID=$(curl -s -X GET "http://localhost:8080/admin/realms/mcp-demo/users?username=alice" \
-  -H "Authorization: Bearer ${TOKEN}" | python3 -c "import sys, json; users = json.load(sys.stdin); print(users[0]['id'] if users else '')" 2>/dev/null || echo "")
+  users_json="$(keycloak_api GET "$token" "/admin/realms/${KEYCLOAK_REALM}/users?username=${username}&exact=true")"
+  user_id="$(jq -r '.[0].id // empty' <<<"$users_json")"
+  if [[ -z "$user_id" ]]; then
+    err "Failed to retrieve user ID for '${username}'"
+    return 1
+  fi
+  ok "User ready: ${username} (ID: ${user_id})"
+}
 
-if [ -z "$ALICE_USER_ID" ]; then
-  echo "Warning: Could not retrieve alice user ID"
-else
-  echo "alice user ID: $ALICE_USER_ID"
-  echo "$ALICE_USER_ID" > /tmp/alice_user_id.txt
+# ==============================================================================
+# Main Entrypoint
+# ==============================================================================
+main() {
+  log "Initializing Keycloak..."
+  require_cmds curl jq
+
+  wait_for_keycloak
+
+  local token client_uuid
+  token="$(get_keycloak_token)" || { err "Failed to obtain Keycloak admin token"; return 1; }
+
+  ensure_realm "$token"
+  client_uuid="$(ensure_client "$token")"
+  ok "Client ready: ${KEYCLOAK_CLIENT_ID} (UUID: ${client_uuid})"
+  ensure_client_mappers "$token" "$client_uuid"
+
+  ensure_user "$token" "alice" "alice123" "alice@example.com" "Alice" "Smith"
+  ensure_user "$token" "bob"   "bob123"   "bob@example.com"   "Bob"   "Jones"
+
+  ok "Keycloak initialization completed!"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  main "$@"
 fi
-
-# User 2: bob
-echo "Creating user: bob..."
-BOB_RESPONSE=$(curl -s -X POST "http://localhost:8080/admin/realms/mcp-demo/users" \
-  -H "Authorization: Bearer ${TOKEN}" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "username": "bob",
-    "email": "bob@example.com",
-    "firstName": "Bob",
-    "lastName": "Jones",
-    "enabled": true,
-    "credentials": [{
-      "type": "password",
-      "value": "bob123",
-      "temporary": false
-    }]
-  }')
-
-# Get bob user ID
-sleep 2
-BOB_USER_ID=$(curl -s -X GET "http://localhost:8080/admin/realms/mcp-demo/users?username=bob" \
-  -H "Authorization: Bearer ${TOKEN}" | python3 -c "import sys, json; users = json.load(sys.stdin); print(users[0]['id'] if users else '')" 2>/dev/null || echo "")
-
-if [ -z "$BOB_USER_ID" ]; then
-  echo "Warning: Could not retrieve bob user ID"
-else
-  echo "bob user ID: $BOB_USER_ID"
-  echo "$BOB_USER_ID" > /tmp/bob_user_id.txt
-fi
-
-echo "Keycloak initialization completed!"
-echo ""
-echo "Users created:"
-echo "  - alice / alice123 (ID: ${ALICE_USER_ID:-N/A})"
-echo "  - bob / bob123 (ID: ${BOB_USER_ID:-N/A})"
-
